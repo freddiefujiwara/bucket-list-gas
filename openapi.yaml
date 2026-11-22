@@ -1,0 +1,203 @@
+openapi: 3.0.3
+info:
+  title: Bucket List API
+  version: "1.0.0"
+  description: |
+    A Google Apps Script-backed API that serves bucket list items from a Google
+    Sheet. Responses are returned as JSON text.
+    All endpoints require authentication: a Google ID token (owner) or a
+    temporary share token (owner-equivalent, 30 days), issued via the
+    issue_share action.
+servers:
+  - url: https://script.google.com/macros/s/AKfycbwUF0Lt3OG5kE0IqTyrkciEcUFIXZULI7aM-xJtR_4nrvqOSlIOVKADtFolAvSwFko6Vw
+    description: Google Apps Script deployment URL
+paths:
+  /exec:
+    get:
+      summary: List bucket list items
+      description: |
+        Returns all bucket list items from the "list" sheet.
+      parameters:
+        - name: id_token
+          in: query
+          required: false
+          description: Google ID token of the owner.
+          schema:
+            type: string
+        - name: share_token
+          in: query
+          required: false
+          description: Temporary share token from issue_share.
+          schema:
+            type: string
+        - name: action
+          in: query
+          required: false
+          description: issue_share or revoke_share (owner ID token required).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Bucket list items.
+          content:
+            text/plain:
+              schema:
+                $ref: "#/components/schemas/BucketListItems"
+              examples:
+                success:
+                  summary: JSON response
+                  value:
+                    - id: 1
+                      target_age: 40
+                      completed: true
+                      image_url: https://example.com/image.jpg
+                      category: Travel
+                      title: Visit Japan
+                      note: Explore Tokyo and Kyoto.
+                      completed_at: "2023-10-27T10:00:00.000Z"
+                    - id: 2
+                      target_age: 50
+                      completed: false
+                      image_url: ""
+                      category: Skill
+                      title: Learn to play the guitar
+                      note: ""
+                      completed_at: null
+        "404":
+          description: Sheet not found.
+          content:
+            text/plain:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Manage bucket list items
+      description: |
+        JSON body with an action and credentials (id_token or share_token in
+        the body). Actions: update_item (item object with id and the fields
+        to change), add_item (item object without id), delete_item (id).
+        Completing an item stamps completed_at automatically; uncompleting
+        clears it. The management columns next_action, progress and status
+        are added to the sheet automatically on first write.
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [update_item, add_item, delete_item]
+                id_token:
+                  type: string
+                share_token:
+                  type: string
+                id:
+                  type: integer
+                item:
+                  $ref: "#/components/schemas/BucketListItemInput"
+      responses:
+        "200":
+          description: The operation succeeded.
+          content:
+            text/plain:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  id:
+                    type: integer
+components:
+  schemas:
+    BucketListItems:
+      type: array
+      items:
+        $ref: "#/components/schemas/BucketListItem"
+    BucketListItem:
+      type: object
+      properties:
+        id:
+          type: integer
+          nullable: true
+          description: Unique identifier from the sheet.
+        target_age:
+          type: integer
+          description: Normalized target age (rounded down to nearest decade).
+        completed:
+          type: boolean
+        image_url:
+          type: string
+          description: URL to an image, or empty string if invalid.
+        category:
+          type: string
+        title:
+          type: string
+        note:
+          type: string
+        next_action:
+          type: string
+          description: Management field - the next concrete step.
+        progress:
+          type: string
+          description: Management field - free-form progress memo.
+        status:
+          type: string
+          description: Management field - "in_progress" when the item is underway, empty otherwise.
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: ISO 8601 timestamp when completed, null if not completed.
+      required:
+        - id
+        - target_age
+        - completed
+        - image_url
+        - category
+        - title
+        - note
+        - completed_at
+    BucketListItemInput:
+      type: object
+      properties:
+        id:
+          type: integer
+        target_age:
+          type: integer
+        completed:
+          type: boolean
+        image_url:
+          type: string
+        category:
+          type: string
+        title:
+          type: string
+        note:
+          type: string
+        next_action:
+          type: string
+        progress:
+          type: string
+        status:
+          type: string
+          description: '"in_progress" or empty; other values are stored as empty.'
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: integer
+            message:
+              type: string
+          required:
+            - code
+            - message
+      required:
+        - error
