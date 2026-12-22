@@ -75,6 +75,8 @@ const getSpreadsheet_ = () =>
 // Script Properties required:
 //   AVAILABLE_GMAILS: comma-separated emails allowed to use the app
 //   GOOGLE_OAUTH_CLIENT_ID: OAuth client ID used to verify ID tokens
+//   URLFETCH_STATS_TOKEN: dedicated stats-only token for
+//     action=urlfetch_stats (see hasUrlFetchStatsToken_ below)
 
 const extractIdToken_ = (e) => {
   const headers = (e && e.headers) || {};
@@ -289,6 +291,25 @@ const requireOwnerAuth_ = (e, params) => {
     return;
   }
   verifyGoogleIdTokenOrThrow_(extractIdToken_(e));
+};
+
+// The UrlFetch counts also have a dedicated stats-only token
+// (URLFETCH_STATS_TOKEN script property, same pattern as ai-gas):
+// a collector holding only that token can read
+// action=urlfetch_stats without a live owner session / ID token,
+// and the token opens nothing else. It fails closed while the
+// property is unset; owner authentication keeps working as before.
+const hasUrlFetchStatsToken_ = (token) => {
+  const expected = getScriptProperty_("URLFETCH_STATS_TOKEN");
+  if (typeof token !== "string" || !token || !expected) {
+    return false;
+  }
+  let diff = token.length ^ expected.length;
+  const length = Math.max(token.length, expected.length);
+  for (let i = 0; i < length; i += 1) {
+    diff |= token.charCodeAt(i % token.length) ^ expected.charCodeAt(i % expected.length);
+  }
+  return diff === 0;
 };
 
 /**
@@ -751,12 +772,15 @@ function doGetInner_(e) {
   const params = (e && e.parameter) || {};
 
   // UrlFetch counts are owner-only (owner session or a verified
-  // owner ID token); share sessions do not unlock them.
+  // owner ID token) or readable with the dedicated stats-only
+  // token; share sessions do not unlock them.
   if (params.action === "urlfetch_stats") {
-    try {
-      requireOwnerAuth_(e, params);
-    } catch (error) {
-      return authErrorResponse_(error);
+    if (!hasUrlFetchStatsToken_(params.token)) {
+      try {
+        requireOwnerAuth_(e, params);
+      } catch (error) {
+        return authErrorResponse_(error);
+      }
     }
     return createJsonResponse({ ok: true, counts: urlFetchStats_() });
   }
@@ -830,12 +854,14 @@ function doPostInner_(e) {
   }
 
   if (body && body.action === "urlfetch_stats") {
-    try {
-      if (!body.session_token || !validateOwnerToken_(body.session_token)) {
-        verifyGoogleIdTokenOrThrow_(body.id_token || extractIdToken_(e));
+    if (!hasUrlFetchStatsToken_(body.token)) {
+      try {
+        if (!body.session_token || !validateOwnerToken_(body.session_token)) {
+          verifyGoogleIdTokenOrThrow_(body.id_token || extractIdToken_(e));
+        }
+      } catch (error) {
+        return authErrorResponse_(error);
       }
-    } catch (error) {
-      return authErrorResponse_(error);
     }
     return createJsonResponse({ ok: true, counts: urlFetchStats_() });
   }
@@ -910,7 +936,8 @@ function doPostInner_(e) {
 // executions cannot overwrite each other's increment. Metering
 // failures are swallowed and never block the real request. Reading
 // the counts (action=urlfetch_stats) is wired inside each app's
-// owner authentication; there is no unauthenticated stats response
+// owner authentication, or behind the dedicated
+// URLFETCH_STATS_TOKEN; there is no unauthenticated stats response
 // here.
 var urlFetchPending_ = 0;
 var urlFetchPendingSince_ = 0;

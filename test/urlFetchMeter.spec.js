@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import crypto from 'node:crypto';
 
 // UrlFetch meter: in-memory pending counts, batched flush to script
-// properties, and owner-only urlfetch_stats reads.
+// properties, and owner / stats-token urlfetch_stats reads.
 
 let store;
 let calls;
@@ -473,6 +473,50 @@ describe('urlfetch_stats auth (bucket-list-gas)', { timeout: 20000 }, () => {
     // 9 stored + 1 for the tokeninfo verification fetch itself.
     expect(post(Code, { action: 'urlfetch_stats', id_token: 'good' }))
       .toEqual({ ok: true, counts: { '2026-12-22': 10 } });
+  });
+
+  it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', async () => {
+    const Code = await load({
+      AVAILABLE_GMAILS: 'owner@example.com',
+      GOOGLE_OAUTH_CLIENT_ID: 'client-id',
+      URLFETCH_STATS_TOKEN: 'dummy-stats-token',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    expect(post(Code, { action: 'urlfetch_stats', token: 'dummy-stats-token' }))
+      .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    // Wrong, empty, and non-string tokens fall through to owner auth.
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'wrong-stats-token' },
+    })).error.code).toBe(401);
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'short' },
+    })).error.code).toBe(401);
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: '' },
+    })).error.code).toBe(401);
+    expect(post(Code, { action: 'urlfetch_stats', token: 123 }).error.code).toBe(401);
+    // The stats token opens nothing else.
+    expect(parse(Code.doGet({
+      parameter: { action: 'issue_share', token: 'dummy-stats-token' },
+    })).error.code).toBe(401);
+    expect(post(Code, { action: 'update_item', token: 'dummy-stats-token', id: 1 })
+      .error.code).toBe(401);
+  });
+
+  it('fails closed for the stats token while URLFETCH_STATS_TOKEN is unset', async () => {
+    const Code = await load({
+      AVAILABLE_GMAILS: 'owner@example.com',
+      GOOGLE_OAUTH_CLIENT_ID: 'client-id',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    })).error.code).toBe(401);
+    expect(post(Code, { action: 'urlfetch_stats', token: 'dummy-stats-token' })
+      .error.code).toBe(401);
   });
 
   it('drops small pending counts at doGet/doPost exit and flushes 20', async () => {
