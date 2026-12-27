@@ -1,6 +1,6 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import crypto from 'node:crypto';
+import crypto, { generateKeyPairSync, sign } from 'node:crypto';
 
 // UrlFetch meter: in-memory pending counts, batched flush to script
 // properties, and owner / stats-token urlfetch_stats reads.
@@ -16,6 +16,45 @@ let lastSandbox;
 function sha256Hex(text) {
   return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
 }
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy only.
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_KID = 'test-key-1';
+const TEST_JWK = { ...publicKey.export({ format: 'jwk' }), kid: TEST_KID, alg: 'RS256', use: 'sig' };
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) => Buffer.from(
+  typeof value === 'string' ? value : JSON.stringify(value), 'utf8',
+).toString('base64url');
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: 'RS256', typ: 'JWT', kid: TEST_KID, ...header }),
+    base64Url({
+      iss: 'https://accounts.google.com',
+      aud: 'client-id',
+      sub: 'subject-1',
+      email: 'owner@example.com',
+      email_verified: true,
+      iat: now,
+      exp: now + 3600,
+      ...claims,
+    }),
+  ].join('.');
+  const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), privateKey)
+    .toString('base64url');
+  return signingInput + '.' + signature;
+};
+const validIdToken = () => makeIdToken();
+const tamperedIdToken = () => {
+  const [header, , signature] = makeIdToken().split('.');
+  const now = Math.floor(Date.now() / 1000);
+  return [header, base64Url({
+    iss: 'https://accounts.google.com', aud: 'client-id',
+    email: 'owner@example.com', email_verified: true, iat: now, exp: now + 3600,
+  }), signature].join('.');
+};
 
 function makeSheet(rows) {
   return {
@@ -453,26 +492,19 @@ describe('urlfetch_stats auth (bucket-list-gas)', { timeout: 20000 }, () => {
       .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
   });
 
-  it('allows a verified owner ID token on POST', async () => {
-    fetchImpl = () => ({
-      getResponseCode: () => 200,
-      getContentText: () => JSON.stringify({
-        iss: 'https://accounts.google.com',
-        aud: 'client-id',
-        exp: Math.floor(nowMs / 1000) + 3600,
-        email_verified: 'true',
-        email: 'owner@example.com',
-        sub: 'subject-1',
-      }),
-    });
+  it('allows a verified owner ID token on POST with no UrlFetch', async () => {
+    fetchImpl = () => {
+      throw new Error('UrlFetch must not be called');
+    };
     const Code = await load({
       AVAILABLE_GMAILS: 'owner@example.com',
       GOOGLE_OAUTH_CLIENT_ID: 'client-id',
+      GOOGLE_JWKS_JSON: TEST_JWKS,
       'urlfetch_count_2026-12-22': '9',
     });
-    // 9 stored + 1 for the tokeninfo verification fetch itself.
-    expect(post(Code, { action: 'urlfetch_stats', id_token: 'good' }))
-      .toEqual({ ok: true, counts: { '2026-12-22': 10 } });
+    // Local verification spends no UrlFetch: the count stays 9.
+    expect(post(Code, { action: 'urlfetch_stats', id_token: validIdToken() }))
+      .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
   });
 
   it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', async () => {

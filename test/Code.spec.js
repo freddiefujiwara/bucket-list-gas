@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 
 import * as testData from "./testData.js";
 
@@ -111,7 +112,7 @@ const mockSpreadsheetApp = {
 
 // Script properties: the top-level beforeEach installs AUTH_PROPERTIES by
 // default, so every test runs with authentication on; tests present
-// "valid-token" as the ID token credential.
+// a locally minted ID token as the credential.
 let scriptProperties = {};
 const mockPropertiesService = {
   getScriptProperties: vi.fn(() => ({
@@ -125,8 +126,10 @@ const mockPropertiesService = {
 let uuidCounter = 0;
 const mockUtilities = {
   DigestAlgorithm: { SHA_256: "SHA_256" },
+  Charset: { UTF_8: "UTF_8" },
   computeDigest: vi.fn((algorithm, value) =>
-    Array.from(String(value)).map((char) => char.charCodeAt(0))
+    [...createHash("sha256").update(String(value), "utf8").digest()]
+      .map((byte) => (byte > 127 ? byte - 256 : byte))
   ),
   formatDate: vi.fn((date, timeZone, format) => {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -150,34 +153,50 @@ const mockUtilities = {
   ),
 };
 
-const tokenInfoPayload = (email) => ({
-  iss: "https://accounts.google.com",
-  aud: "test-client-id",
-  exp: Math.floor(Date.now() / 1000) + 3600,
-  email_verified: "true",
-  email,
-  sub: "subject-1",
-});
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy only.
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const TEST_KID = "test-key-1";
+const TEST_JWK = { ...publicKey.export({ format: "jwk" }), kid: TEST_KID, alg: "RS256", use: "sig" };
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) => Buffer.from(
+  typeof value === "string" ? value : JSON.stringify(value), "utf8",
+).toString("base64url");
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: "RS256", typ: "JWT", kid: TEST_KID, ...header }),
+    base64Url({
+      iss: "https://accounts.google.com",
+      aud: "test-client-id",
+      sub: "subject-1",
+      email: "owner@example.com",
+      email_verified: true,
+      iat: now,
+      exp: now + 3600,
+      ...claims,
+    }),
+  ].join(".");
+  const signature = sign("sha256", Buffer.from(signingInput, "utf8"), privateKey)
+    .toString("base64url");
+  return signingInput + "." + signature;
+};
+const validIdToken = () => makeIdToken();
+const tamperedIdToken = () => {
+  const [header, , signature] = makeIdToken().split(".");
+  const now = Math.floor(Date.now() / 1000);
+  return [header, base64Url({
+    iss: "https://accounts.google.com", aud: "test-client-id",
+    email: "owner@example.com", email_verified: true, iat: now, exp: now + 3600,
+  }), signature].join(".");
+};
 
+// Known-kid verification is local: any UrlFetch here is a JWKS
+// refresh, which the default mock refuses.
 const mockUrlFetchApp = {
-  fetch: vi.fn((url) => {
-    const token = new URL(url).searchParams.get("id_token");
-    if (token === "valid-token") {
-      return {
-        getResponseCode: () => 200,
-        getContentText: () => JSON.stringify(tokenInfoPayload("owner@example.com")),
-      };
-    }
-    if (token === "other-token") {
-      return {
-        getResponseCode: () => 200,
-        getContentText: () => JSON.stringify(tokenInfoPayload("someone@example.com")),
-      };
-    }
-    return {
-      getResponseCode: () => 400,
-      getContentText: () => "{}",
-    };
+  fetch: vi.fn(() => {
+    throw new Error("UrlFetch must not be called");
   }),
 };
 
@@ -286,6 +305,7 @@ const mockScriptApp = {
 const AUTH_PROPERTIES = {
   AVAILABLE_GMAILS: "owner@example.com",
   GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+  GOOGLE_JWKS_JSON: TEST_JWKS,
 };
 
 // Stub the global objects before each test
@@ -331,7 +351,7 @@ describe("doGet", () => {
   });
 
   it("should return JSON with TEXT MIME type", () => {
-    const e = { parameter: { id_token: "valid-token" } };
+    const e = { parameter: { id_token: validIdToken() } };
     const result = doGet(e);
     const parsedResult = JSON.parse(result.content);
 
@@ -342,7 +362,7 @@ describe("doGet", () => {
 
   it("should return a 404 error if the sheet is not found", () => {
     mockSpreadsheet.getSheetByName.mockReturnValue(null);
-    const e = { parameter: { id_token: "valid-token" } };
+    const e = { parameter: { id_token: validIdToken() } };
     const result = doGet(e);
     const parsedError = JSON.parse(result.content);
 
@@ -353,7 +373,7 @@ describe("doGet", () => {
 
   it("should run without error when called with a minimal event", () => {
     // The smallest event object a real authenticated HTTP request produces
-    const result = doGet({ parameter: { id_token: "valid-token" } });
+    const result = doGet({ parameter: { id_token: validIdToken() } });
     const parsedResult = JSON.parse(result.content);
     expect(parsedResult).toHaveLength(2);
     expect(result.mimeType).toBe(mockContentService.MimeType.TEXT);
@@ -361,7 +381,7 @@ describe("doGet", () => {
 
   it("should handle an empty sheet (no data) and return an empty array", () => {
     setMockSheetData([]);
-    const e = { parameter: { id_token: "valid-token" } };
+    const e = { parameter: { id_token: validIdToken() } };
     const result = doGet(e);
     const parsedResult = JSON.parse(result.content);
     expect(parsedResult).toEqual([]);
@@ -369,7 +389,7 @@ describe("doGet", () => {
 
   it("should handle a sheet with only headers and return an empty array", () => {
     setMockSheetData([testData.headers]);
-    const e = { parameter: { id_token: "valid-token" } };
+    const e = { parameter: { id_token: validIdToken() } };
     const result = doGet(e);
     const parsedResult = JSON.parse(result.content);
     expect(parsedResult).toEqual([]);
@@ -688,23 +708,109 @@ describe("doGet authentication", () => {
   });
 
   it("rejects a forbidden email with 403", () => {
-    const result = doGet({ parameter: { id_token: "other-token" } });
+    const result = doGet({ parameter: { id_token: makeIdToken({ email: "someone@example.com" }) } });
     const parsed = JSON.parse(result.content);
     expect(parsed.error.code).toBe(403);
     expect(parsed.error.message).toBe("forbidden email");
   });
 
   it("accepts a valid id token", () => {
-    const result = doGet({ parameter: { id_token: "valid-token" } });
+    const result = doGet({ parameter: { id_token: validIdToken() } });
     const parsed = JSON.parse(result.content);
     expect(Array.isArray(parsed)).toBe(true);
     expect(parsed).toHaveLength(2);
   });
 
+  it("verifies a known kid with no UrlFetch and rejects tampered/aud/exp", () => {
+    mockUrlFetchApp.fetch.mockClear();
+    const ok = doGet({ parameter: { id_token: validIdToken() } });
+    expect(Array.isArray(JSON.parse(ok.content))).toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    for (const idToken of [
+      tamperedIdToken(),
+      makeIdToken({ aud: "other-client" }),
+      makeIdToken({ exp: now - 3600 }),
+      makeIdToken({}, { alg: "none" }),
+    ]) {
+      const result = doGet({ parameter: { id_token: idToken } });
+      expect(JSON.parse(result.content).error.code).toBe(401);
+    }
+    expect(mockUrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects bad iss/nbf/iat/email claims and a missing client ID", () => {
+    mockUrlFetchApp.fetch.mockClear();
+    const now = Math.floor(Date.now() / 1000);
+    for (const idToken of [
+      makeIdToken({ iss: "https://example.com" }),
+      makeIdToken({ nbf: now + 3600 }),
+      makeIdToken({ iat: now + 3600 }),
+      makeIdToken({ email_verified: false }),
+      makeIdToken({ email: "" }),
+    ]) {
+      const result = doGet({ parameter: { id_token: idToken } });
+      expect(JSON.parse(result.content).error.code).toBe(401);
+    }
+    // Embedded snapshot kid: found locally, signature still checked.
+    delete scriptProperties.GOOGLE_JWKS_JSON;
+    const embedded = doGet({
+      parameter: { id_token: makeIdToken({}, { kid: "943a3a5d7d919625a454e489b75c29adab57acba" }) },
+    });
+    expect(JSON.parse(embedded.content).error.code).toBe(401);
+    expect(mockUrlFetchApp.fetch).not.toHaveBeenCalled();
+    scriptProperties.GOOGLE_JWKS_JSON = TEST_JWKS;
+    delete scriptProperties.GOOGLE_OAUTH_CLIENT_ID;
+    const missing = doGet({ parameter: { id_token: validIdToken() } });
+    expect(JSON.parse(missing.content).error.message)
+      .toBe("missing GOOGLE_OAUTH_CLIENT_ID");
+  });
+
+  it("fetches and caches the JWKS once for an unknown kid, then stays local", () => {
+    delete scriptProperties.GOOGLE_JWKS_JSON;
+    mockUrlFetchApp.fetch.mockClear();
+    mockUrlFetchApp.fetch.mockImplementation((url) => {
+      expect(url).toBe("https://www.googleapis.com/oauth2/v3/certs");
+      return { getResponseCode: () => 200, getContentText: () => TEST_JWKS };
+    });
+    try {
+      const first = doGet({ parameter: { id_token: validIdToken() } });
+      expect(Array.isArray(JSON.parse(first.content))).toBe(true);
+      expect(mockUrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+      expect(scriptProperties.GOOGLE_JWKS_JSON).toBe(TEST_JWKS);
+      const second = doGet({ parameter: { id_token: validIdToken() } });
+      expect(Array.isArray(JSON.parse(second.content))).toBe(true);
+      expect(mockUrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      mockUrlFetchApp.fetch.mockImplementation(() => {
+        throw new Error("UrlFetch must not be called");
+      });
+    }
+  });
+
+  it("fails closed for an unknown kid when the JWKS fetch fails", () => {
+    delete scriptProperties.GOOGLE_JWKS_JSON;
+    // Default fetch mock throws (quota-style failure).
+    const thrown = doGet({ parameter: { id_token: validIdToken() } });
+    expect(JSON.parse(thrown.content).error.code).toBe(401);
+    mockUrlFetchApp.fetch.mockImplementation(() => ({
+      getResponseCode: () => 500,
+      getContentText: () => "error",
+    }));
+    try {
+      const httpError = doGet({ parameter: { id_token: validIdToken() } });
+      expect(JSON.parse(httpError.content).error.code).toBe(401);
+      expect(scriptProperties.GOOGLE_JWKS_JSON).toBeUndefined();
+    } finally {
+      mockUrlFetchApp.fetch.mockImplementation(() => {
+        throw new Error("UrlFetch must not be called");
+      });
+    }
+  });
+
   it("accepts an id token from the Authorization header", () => {
     const result = doGet({
       parameter: {},
-      headers: { Authorization: "Bearer valid-token" },
+      headers: { Authorization: `Bearer ${validIdToken()}` },
     });
     const parsed = JSON.parse(result.content);
     expect(Array.isArray(parsed)).toBe(true);
@@ -715,7 +821,7 @@ describe("doGet authentication", () => {
     expect(JSON.parse(denied.content).error.code).toBe(401);
 
     const issued = doGet({
-      parameter: { action: "issue_share", id_token: "valid-token" },
+      parameter: { action: "issue_share", id_token: validIdToken() },
     });
     const issuedBody = JSON.parse(issued.content);
     expect(issuedBody.share_token).toBeTruthy();
@@ -725,7 +831,7 @@ describe("doGet authentication", () => {
     expect(JSON.parse(viaShare.content)).toHaveLength(2);
 
     const revoked = doGet({
-      parameter: { action: "revoke_share", id_token: "valid-token" },
+      parameter: { action: "revoke_share", id_token: validIdToken() },
     });
     expect(JSON.parse(revoked.content)).toEqual({ revoked: true });
 
@@ -765,7 +871,7 @@ describe("doGet owner sessions", () => {
 
   const exchange = () =>
     JSON.parse(
-      doGet({ parameter: { action: "exchange_session", id_token: "valid-token" } }).content
+      doGet({ parameter: { action: "exchange_session", id_token: validIdToken() } }).content
     );
 
   it("exchanges a Google ID token for a 30-day owner session", () => {
@@ -852,7 +958,7 @@ describe("doPost", () => {
   });
 
   it("rejects an unknown action", () => {
-    const result = post({ action: "explode", id_token: "valid-token" });
+    const result = post({ action: "explode", id_token: validIdToken() });
     expect(JSON.parse(result.content).error.code).toBe(400);
   });
 
@@ -864,7 +970,7 @@ describe("doPost", () => {
   it("updates editable fields of an existing item", () => {
     const result = post({
       action: "update_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       item: { id: 1, title: "新しいタイトル", note: "更新メモ", next_action: "予約する" },
     });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
@@ -880,7 +986,7 @@ describe("doPost", () => {
     const fakeNow = new Date("2026-11-07T00:00:00.000Z");
     vi.useFakeTimers();
     vi.setSystemTime(fakeNow);
-    const result = post({ action: "update_item", id_token: "valid-token", item: { id: 1, completed: true } });
+    const result = post({ action: "update_item", id_token: validIdToken(), item: { id: 1, completed: true } });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
     const row = mockSheet.data[1];
     expect(row[6]).toBe(true);
@@ -889,7 +995,7 @@ describe("doPost", () => {
   });
 
   it("clears completed_at when an item is uncompleted", () => {
-    const result = post({ action: "update_item", id_token: "valid-token", item: { id: 2, completed: false } });
+    const result = post({ action: "update_item", id_token: validIdToken(), item: { id: 2, completed: false } });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 2 });
     const row = mockSheet.data[2];
     expect(row[6]).toBe(false);
@@ -897,14 +1003,14 @@ describe("doPost", () => {
   });
 
   it("returns 404 when updating a missing item", () => {
-    const result = post({ action: "update_item", id_token: "valid-token", item: { id: 999, title: "x" } });
+    const result = post({ action: "update_item", id_token: validIdToken(), item: { id: 999, title: "x" } });
     expect(JSON.parse(result.content).error.code).toBe(404);
   });
 
   it("adds an item with the next id", () => {
     const result = post({
       action: "add_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       item: { title: "追加アイテム", category: "場所・旅行", target_age: 50 },
     });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 3 });
@@ -915,20 +1021,20 @@ describe("doPost", () => {
   });
 
   it("deletes an item", () => {
-    const result = post({ action: "delete_item", id_token: "valid-token", id: 1 });
+    const result = post({ action: "delete_item", id_token: validIdToken(), id: 1 });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
     expect(mockSheet.data).toHaveLength(2);
     expect(mockSheet.data[1][0]).toBe(2);
   });
 
   it("returns 404 when deleting a missing item", () => {
-    const result = post({ action: "delete_item", id_token: "valid-token", id: 999 });
+    const result = post({ action: "delete_item", id_token: validIdToken(), id: 999 });
     expect(JSON.parse(result.content).error.code).toBe(404);
   });
 
   it("writes through a share token", () => {
     const issued = doGet({
-      parameter: { action: "issue_share", id_token: "valid-token" },
+      parameter: { action: "issue_share", id_token: validIdToken() },
     });
     const token = JSON.parse(issued.content).share_token;
     const result = post({
@@ -944,7 +1050,7 @@ describe("doPost", () => {
   it("updates the status field of an existing item", () => {
     const result = post({
       action: "update_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       item: { id: 1, status: "in_progress" },
     });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
@@ -956,7 +1062,7 @@ describe("doPost", () => {
   it("stores an unknown status value as an empty string", () => {
     const result = post({
       action: "update_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       item: { id: 1, status: "doing" },
     });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
@@ -967,7 +1073,7 @@ describe("doPost", () => {
   it("adds an item with a status", () => {
     const result = post({
       action: "add_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       item: { title: "進行中の項目", status: "in_progress" },
     });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 3 });
@@ -1137,17 +1243,17 @@ describe("article generation", () => {
   });
 
   it("runs generation through doPost actions and installs the hourly trigger once", () => {
-    const generated = post({ action: "generate_article", id_token: "valid-token" });
+    const generated = post({ action: "generate_article", id_token: validIdToken() });
     expect(JSON.parse(generated.content).ok).toBe(true);
 
-    const first = post({ action: "sync_article", id_token: "valid-token" });
+    const first = post({ action: "sync_article", id_token: validIdToken() });
     expect(JSON.parse(first.content)).toEqual({
       ok: true,
       regenerated: false,
       triggerInstalled: true,
     });
 
-    const second = post({ action: "sync_article", id_token: "valid-token" });
+    const second = post({ action: "sync_article", id_token: validIdToken() });
     expect(JSON.parse(second.content)).toEqual({
       ok: true,
       regenerated: false,
@@ -1157,7 +1263,7 @@ describe("article generation", () => {
 
   it("returns a 500 error from doPost when ARTICLE_DOC_ID is missing", () => {
     delete scriptProperties.ARTICLE_DOC_ID;
-    const result = post({ action: "generate_article", id_token: "valid-token" });
+    const result = post({ action: "generate_article", id_token: validIdToken() });
     expect(JSON.parse(result.content).error.code).toBe(500);
   });
 });

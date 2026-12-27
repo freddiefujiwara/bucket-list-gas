@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fc from "fast-check";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 
 import * as testData from "./testData.js";
 
@@ -108,8 +109,10 @@ const mockPropertiesService = {
 
 const mockUtilities = {
   DigestAlgorithm: { SHA_256: "SHA_256" },
+  Charset: { UTF_8: "UTF_8" },
   computeDigest: vi.fn((algorithm, value) =>
-    Array.from(String(value)).map((char) => char.charCodeAt(0))
+    [...createHash("sha256").update(String(value), "utf8").digest()]
+      .map((byte) => (byte > 127 ? byte - 256 : byte))
   ),
   formatDate: vi.fn((date, timeZone, format) => {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -130,32 +133,57 @@ const mockUtilities = {
   getUuid: vi.fn(() => "00000000-0000-4000-8000-000000000001"),
 };
 
-const tokenInfoPayload = (email) => ({
-  iss: "https://accounts.google.com",
-  aud: "test-client-id",
-  exp: Math.floor(Date.now() / 1000) + 3600,
-  email_verified: "true",
-  email,
-  sub: "subject-1",
-});
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy only.
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const TEST_KID = "test-key-1";
+const TEST_JWK = { ...publicKey.export({ format: "jwk" }), kid: TEST_KID, alg: "RS256", use: "sig" };
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) => Buffer.from(
+  typeof value === "string" ? value : JSON.stringify(value), "utf8",
+).toString("base64url");
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: "RS256", typ: "JWT", kid: TEST_KID, ...header }),
+    base64Url({
+      iss: "https://accounts.google.com",
+      aud: "test-client-id",
+      sub: "subject-1",
+      email: "owner@example.com",
+      email_verified: true,
+      iat: now,
+      exp: now + 3600,
+      ...claims,
+    }),
+  ].join(".");
+  const signature = sign("sha256", Buffer.from(signingInput, "utf8"), privateKey)
+    .toString("base64url");
+  return signingInput + "." + signature;
+};
+const validIdToken = () => makeIdToken();
+const tamperedIdToken = () => {
+  const [header, , signature] = makeIdToken().split(".");
+  const now = Math.floor(Date.now() / 1000);
+  return [header, base64Url({
+    iss: "https://accounts.google.com", aud: "test-client-id",
+    email: "owner@example.com", email_verified: true, iat: now, exp: now + 3600,
+  }), signature].join(".");
+};
 
+// Known-kid verification is local: any UrlFetch here is a JWKS
+// refresh, which the default mock refuses.
 const mockUrlFetchApp = {
-  fetch: vi.fn((url) => {
-    const token = new URL(url).searchParams.get("id_token");
-    if (token === "valid-token") {
-      return {
-        getResponseCode: () => 200,
-        getContentText: () =>
-          JSON.stringify(tokenInfoPayload("owner@example.com")),
-      };
-    }
-    return { getResponseCode: () => 400, getContentText: () => "{}" };
+  fetch: vi.fn(() => {
+    throw new Error("UrlFetch must not be called");
   }),
 };
 
 const AUTH_PROPERTIES = {
   AVAILABLE_GMAILS: "owner@example.com",
   GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+  GOOGLE_JWKS_JSON: TEST_JWKS,
 };
 
 beforeEach(async () => {
@@ -450,7 +478,7 @@ describe("doPost / doGet with deformed request bodies", () => {
 
   it("stores an unstringifiable title as empty on update_item", () => {
     const result = post(
-      '{"action":"update_item","id_token":"valid-token","item":{"id":1,"title":{"toString":[]}}}'
+      `{"action":"update_item","id_token":"${validIdToken()}","item":{"id":1,"title":{"toString":[]}}}`
     );
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
     expect(mockSheet.data[1][COL.title]).toBe("");
@@ -458,7 +486,7 @@ describe("doPost / doGet with deformed request bodies", () => {
 
   it("answers 404 for an unstringifiable id on update_item", () => {
     const result = post(
-      '{"action":"update_item","id_token":"valid-token","item":{"id":{"toString":[]},"title":"x"}}'
+      `{"action":"update_item","id_token":"${validIdToken()}","item":{"id":{"toString":[]},"title":"x"}}`
     );
     expect(JSON.parse(result.content).error.code).toBe(404);
   });
@@ -466,7 +494,7 @@ describe("doPost / doGet with deformed request bodies", () => {
   it("does not delete an item when delete_item's id is an array", () => {
     const result = postJson({
       action: "delete_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       id: [1],
     });
     expect(JSON.parse(result.content).error.code).toBe(404);
@@ -476,7 +504,7 @@ describe("doPost / doGet with deformed request bodies", () => {
   it("stores an empty target_age when update_item's target_age is an array", () => {
     const result = postJson({
       action: "update_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       item: { id: 1, target_age: [50] },
     });
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
@@ -485,7 +513,7 @@ describe("doPost / doGet with deformed request bodies", () => {
 
   it("treats an unstringifiable completed flag as not completed", () => {
     const result = post(
-      '{"action":"update_item","id_token":"valid-token","item":{"id":1,"completed":{"toString":[]}}}'
+      `{"action":"update_item","id_token":"${validIdToken()}","item":{"id":1,"completed":{"toString":[]}}}`
     );
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
     expect(mockSheet.data[1][COL.completed]).toBe(false);
@@ -493,7 +521,7 @@ describe("doPost / doGet with deformed request bodies", () => {
 
   it("stores an unstringifiable completed_at as a fresh stamp, not a crash", () => {
     const result = post(
-      '{"action":"update_item","id_token":"valid-token","item":{"id":1,"completed":true,"completed_at":{"toString":[]}}}'
+      `{"action":"update_item","id_token":"${validIdToken()}","item":{"id":1,"completed":true,"completed_at":{"toString":[]}}}`
     );
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 1 });
     const stored = mockSheet.data[1][COL.completed_at];
@@ -503,7 +531,7 @@ describe("doPost / doGet with deformed request bodies", () => {
 
   it("adds an item with an unstringifiable title stored as empty", () => {
     const result = post(
-      '{"action":"add_item","id_token":"valid-token","item":{"title":{"toString":[]}}}'
+      `{"action":"add_item","id_token":"${validIdToken()}","item":{"title":{"toString":[]}}}`
     );
     expect(JSON.parse(result.content)).toEqual({ ok: true, id: 3 });
     expect(mockSheet.data[3][COL.title]).toBe("");
@@ -512,7 +540,7 @@ describe("doPost / doGet with deformed request bodies", () => {
   it("answers 404 without throwing when item is a string", () => {
     const result = postJson({
       action: "update_item",
-      id_token: "valid-token",
+      id_token: validIdToken(),
       item: "junk",
     });
     expect(JSON.parse(result.content).error.code).toBe(404);
@@ -525,7 +553,7 @@ describe("doPost / doGet with deformed request bodies", () => {
       null,
       rowWith({ id: 2, title: "無事な行" }),
     ]);
-    const result = doGet({ parameter: { id_token: "valid-token" } });
+    const result = doGet({ parameter: { id_token: validIdToken() } });
     const parsed = JSON.parse(result.content);
     expect(Array.isArray(parsed)).toBe(true);
     expect(parsed).toHaveLength(3);
@@ -552,7 +580,7 @@ describe("doPost / doGet with deformed request bodies", () => {
           setMockSheetData(testData.normalSheetData.map((row) => [...row]));
           const body = { item, id };
           if (action !== undefined) body.action = action;
-          if (withToken) body.id_token = "valid-token";
+          if (withToken) body.id_token = validIdToken();
           const result = postJson(body);
           const parsed = JSON.parse(result.content);
           expect(
