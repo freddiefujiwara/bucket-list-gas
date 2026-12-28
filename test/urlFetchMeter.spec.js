@@ -218,18 +218,19 @@ describe('urlFetch meter pending/flush', { timeout: 20000 }, () => {
     expect(store.get('urlfetch_count_2026-12-22')).toBe('50');
   });
 
-  it('flushes 10 seconds after the first pending count only once pending reaches 20', async () => {
+  it('flush minimum is 1: flushes 10 seconds after the first pending count', async () => {
     const Code = await load();
     Code.recordUrlFetch_(1);
     nowMs += 10000;
     Code.recordUrlFetch_(1);
-    // 10 seconds elapsed but pending (2) is below 20: no flush, and
-    // the pending count is kept for later accumulation, not dropped.
-    expect(calls.set).toBe(0);
+    // Flush minimum is 1 (2026-12-28): the first pending count
+    // flushes once 10 seconds have elapsed.
+    expect(calls.set).toBe(1);
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('2');
     Code.recordUrlFetch_(17);
-    expect(calls.set).toBe(0);
     Code.recordUrlFetch_(1);
     expect(calls.set).toBe(1);
+    Code.flushUrlFetchCount_();
     expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
   });
 
@@ -245,18 +246,15 @@ describe('urlFetch meter pending/flush', { timeout: 20000 }, () => {
     expect(store.get('urlfetch_count_2026-12-22')).toBe('21');
   });
 
-  it('drops fewer than 20 pending counts at entry exit and flushes 20', async () => {
+  it('exit flush writes even a single pending count', async () => {
     const Code = await load();
-    Code.recordUrlFetch_(19);
     Code.flushUrlFetchCountAtExit_();
-    // No property read or write at all for a small execution, and
-    // the dropped count is not deferred to a later flush.
-    expect(calls.get).toBe(0);
     expect(calls.set).toBe(0);
     expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
-    Code.flushUrlFetchCount_();
-    expect(calls.set).toBe(0);
-    Code.recordUrlFetch_(20);
+    Code.recordUrlFetch_(1);
+    Code.flushUrlFetchCountAtExit_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
+    Code.recordUrlFetch_(19);
     Code.flushUrlFetchCountAtExit_();
     expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
   });
@@ -551,7 +549,7 @@ describe('urlfetch_stats auth (bucket-list-gas)', { timeout: 20000 }, () => {
       .error.code).toBe(401);
   });
 
-  it('drops small pending counts at doGet/doPost exit and flushes 20', async () => {
+  it('records small pending counts at doGet/doPost exit', async () => {
     const Code = await load({
       AVAILABLE_GMAILS: 'owner@example.com',
       GOOGLE_OAUTH_CLIENT_ID: 'client-id',
@@ -559,9 +557,9 @@ describe('urlfetch_stats auth (bucket-list-gas)', { timeout: 20000 }, () => {
     Code.meteredFetch_('https://example.com/');
     expect(calls.set).toBe(0);
     Code.doGet({ parameter: { action: 'urlfetch_stats' } });
-    expect(calls.set).toBe(0);
-    expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
-    Code.recordUrlFetch_(20);
+    // Flush minimum is 1: the single fetch is recorded at exit.
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
+    Code.recordUrlFetch_(19);
     post(Code, { action: 'urlfetch_stats' });
     expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
   });
